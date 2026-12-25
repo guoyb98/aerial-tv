@@ -1,5 +1,5 @@
 {
-  "about": "Per-model corrections; see system/DeviceProfile.kt. Entries match on ro.product.model, first match wins. buildMajorBelow: only while the first number of Build.DISPLAY is below it. Inputs are keyed by hardware id (.../HW5 is 5). A TV's own profile (Control Center input check, or ConfigReceiver device_profile) has the same fields and replaces its entry.",
+  "about": "Per-model corrections; see system/DeviceProfile.kt. Entries match on ro.product.model, first match wins. buildMajorBelow: only while the first number of Build.DISPLAY is below it. incrementalAtLeast: only from this Build.VERSION.INCREMENTAL on. Inputs are keyed by hardware id (.../HW5 is 5). A TV's own profile (Control Center input check, or ConfigReceiver device_profile) has the same fields and replaces its entry.",
   "profiles": [
     {
       "models": ["OPPOCNM632"],
@@ -74,7 +74,7 @@
     },
     {
       "models": ["5S09_A3", "6S58_K6S"],
-      "note": "Coocaa (Tianci, MStar maserati, Android 6): screen_brightness moves mActualBacklight but not the panel; the backlight is in com.tianci.setting's picture page (#895, the owner watched the TV; 6S58_K6S, Android 6, the same, slider 5 -> 95 changed nothing).",
+      "note": "Coocaa (Tianci, MStar maserati, Android 6): screen_brightness moves mActualBacklight but not the panel; the backlight is in com.tianci.setting's picture page (#895, the owner watched the TV; 6S58_K6S, Android 6, the same, slider 5 -> 95 changed nothing). The MStar tvapi PictureManager moves it from a plain app (#2021): VendorBacklight.",
       "ignoresScreenBrightness": true
     },
     {
@@ -93,9 +93,26 @@
       "ignoresScreenBrightness": true
     },
     {
+      "models": ["Konka Android TV 9652"],
+      "note": "Konka 9652 (kkm7642, ME柚OS / Smartisan TNT, Android 9): the backlight moves only through HiMW's Picture.setBacklight; writing screen_brightness and four other keys left the panel at 100 (#2033, the reporter's logcat). VendorBacklight drives it there.",
+      "ignoresScreenBrightness": true
+    },
+    {
       "models": ["KONKA Android TV V810"],
       "note": "Konka (Hi3751V810, Android 8): the slider from 1 to 100 left the panel as it was (#1338, the owner watched the TV; #1327 the same model).",
       "ignoresScreenBrightness": true
+    },
+    {
+      "models": ["VIDAA_TV"],
+      "devices": ["MSD6A348"],
+      "note": "Hisense HZ32E35A (Android 4.4.4, Aerial Lite): no sound after a cold boot: the firmware waits for its own launcher to come up once before it lifts its mute (#1880, the reporter's tests).",
+      "bootUnmute": true
+    },
+    {
+      "models": ["tcl_mt5879_cn"],
+      "incrementalAtLeast": 2026100921,
+      "note": "TCL / FFALCON MT5879, Android 11, firmware V8-T653T11-LF1V751: the first power key after standby is dropped as injected while Home Guard filters keys, so it took two presses; without the filter one wakes it (#1839, three reporters with the remote; #1893 #2042 #2065 the same firmware). 2025103118 has no such check. Later firmwares are taken to keep it.",
+      "neverFilterKeys": true
     }
   ]
 }

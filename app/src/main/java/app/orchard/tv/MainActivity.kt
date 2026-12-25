@@ -1,5 +1,6 @@
 package app.orchard.tv
 
+import app.orchard.tv.system.Receivers
 import android.app.ActivityOptions
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -28,6 +29,7 @@ import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.provider.Settings
@@ -42,6 +44,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.core.content.ContextCompat
@@ -82,6 +85,8 @@ import app.orchard.tv.system.BootOpen
 import app.orchard.tv.system.CecSwitch
 import app.orchard.tv.system.DiagLog
 import app.orchard.tv.system.FrameStats
+import app.orchard.tv.system.DroidlogicTvControl
+import app.orchard.tv.system.HisiliconTpvSources
 import app.orchard.tv.wallpaper.AerialFormats
 import app.orchard.tv.wallpaper.ScreensaverMode
 import app.orchard.tv.system.SystemScreensaver
@@ -94,8 +99,11 @@ import app.orchard.tv.system.NetKind
 import app.orchard.tv.system.SystemProbe
 import app.orchard.tv.system.HisenseSources
 import app.orchard.tv.system.KonkaSources
+import app.orchard.tv.system.EXTRA_FROM_HOME_KEY
 import app.orchard.tv.system.HomeReopen
+import app.orchard.tv.system.LatePress
 import app.orchard.tv.system.LaunchFallback
+import app.orchard.tv.system.returnsFromRecents
 import app.orchard.tv.system.settingsLaunchIntent
 import app.orchard.tv.update.SelfCompile
 import app.orchard.tv.update.Updates
@@ -179,7 +187,7 @@ class MainActivity : ComponentActivity() {
         val picture = Wallpapers.lockedBootBackdrop(this)?.takeIf { it.exists() }
             ?.let { runCatching { BitmapFactory.decodeFile(it.path) }.getOrNull() }
         window.setBackgroundDrawable(picture?.let { BitmapDrawable(resources, it) } ?: ColorDrawable(Color.BLACK))
-        ContextCompat.registerReceiver(this, unlocked, IntentFilter(Intent.ACTION_USER_UNLOCKED), ContextCompat.RECEIVER_EXPORTED)
+        Receivers.register(this, unlocked, IntentFilter(Intent.ACTION_USER_UNLOCKED), ContextCompat.RECEIVER_EXPORTED)
         // Unlocked between the check and the registration.
         if (GuardSetup.isUserUnlocked(this)) startReal(null)
     }
@@ -285,7 +293,9 @@ class MainActivity : ComponentActivity() {
         val fresh = savedInstanceState == null
         FontWarmup.start(this)
         val uhd = UhdCanvas.scale(this)
-        if (DiagLog.softLayer(this)) app.orchard.tv.ui.components.allowHardwareBitmaps = false
+        app.orchard.tv.ui.components.allowHardwareBitmaps =
+            Build.VERSION.SDK_INT >= 26 && Build.FINGERPRINT != "robolectric" &&
+                !DiagLog.softLayer(this) && DiagLog.hardwareBitmaps(this)
         Wallpapers.init(this)
         // A receiver may have started the wallpapers with the app's size; Home's window is the one.
         Wallpapers.fitScreen(this)
@@ -331,6 +341,8 @@ class MainActivity : ComponentActivity() {
             // TVs ship at different densities for the same 1080p panel (Xiaomi 320dpi, TCL 240dpi),
             // which would make the same layout bigger on one and smaller on the other. Aerial is
             // designed on a 960×540 canvas, so it scales that canvas to whatever the panel is.
+            // Read again whenever the window changes size: the metrics alone are no Compose state.
+            LocalConfiguration.current
             val canvas = Density(
                 density = canvasDensity(resources.displayMetrics),
                 fontScale = LocalDensity.current.fontScale,
@@ -354,7 +366,7 @@ class MainActivity : ComponentActivity() {
             setContent(content = home)
         }
 
-        ContextCompat.registerReceiver(
+        Receivers.register(
             this, screenOnReceiver,
             IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) },
             ContextCompat.RECEIVER_NOT_EXPORTED,
@@ -363,7 +375,7 @@ class MainActivity : ComponentActivity() {
         // mounted, which on Sony KD-65X9088H came after the boot catch-up: they stayed off Home
         // until Aerial restarted (issue #1829). No package broadcast is sent for them, only this
         // one, so it is heard while Home exists, stopped or not. Protected: only the system sends it.
-        ContextCompat.registerReceiver(
+        Receivers.register(
             this, externalAppsReceiver,
             IntentFilter(Intent.ACTION_EXTERNAL_APPLICATIONS_AVAILABLE).apply { addAction(Intent.ACTION_EXTERNAL_APPLICATIONS_UNAVAILABLE) },
             ContextCompat.RECEIVER_EXPORTED,
@@ -466,6 +478,7 @@ class MainActivity : ComponentActivity() {
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                screenOffAt = SystemClock.uptimeMillis()
                 BootOpen.noteScreenOff(context)
                 if (realStarted) vm.screenOff = true
                 return
@@ -550,6 +563,11 @@ class MainActivity : ComponentActivity() {
             DiagLog.i("$reason: opening ${intent.first}, what the TV starts on")
             BootOpen.noteOpened(this@MainActivity, again)
             openedAppSinceHome = true
+            // An app that is one of the TV's Homes as well, chosen to start on: opened on purpose,
+            // like its tile. China Mobile TBx1-2e (Hi3798MV320, Android 9): 未来电视 tv.icntv.ott is
+            // the system's Home, and the guard took it for the stock launcher and closed it at once
+            // (issue #2023).
+            if (pkg != null && pkg != packageName && isHomeApp(pkg)) HomeGuardService.allowStockLauncher(this@MainActivity)
             open(intent.second)
             if (again && id != null) nudgeVolumeAfterReopen()
         }
@@ -686,7 +704,7 @@ class MainActivity : ComponentActivity() {
         } else null
         DiagLog.i(
             "display ${m.widthPixels}x${m.heightPixels} ${m.densityDpi}dpi, canvas density ${canvasDensity(m)}, uhd ${UhdCanvas.scale(this)} (${UhdCanvas.why}); $modes; " +
-                "hwui ${systemProperty("debug.hwui.renderer")}, soft_layer=${DiagLog.softLayer(this)}, soft_clock=${DiagLog.softClock(this)} (gles ${DiagLog.glesMajor(this)}), saver_fade_offscreen=${DiagLog.saverFadeOffscreen(this)}",
+                "hwui ${systemProperty("debug.hwui.renderer")}, soft_layer=${DiagLog.softLayer(this)}, hw_bitmaps=${DiagLog.hardwareBitmaps(this)}, soft_clock=${DiagLog.softClock(this)} (gles ${DiagLog.glesMajor(this)}), saver_fade_offscreen=${DiagLog.saverFadeOffscreen(this)}",
         )
         val listener = ViewTreeObserver.OnDrawListener {
             draws++
@@ -947,6 +965,11 @@ class MainActivity : ComponentActivity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    private val latePress = LatePress(ViewConfiguration.getLongPressTimeout().toLong())
+
+    /** The late keys were looked into, once per Home; see HomeGuardService.keysComeLate. */
+    private var lateKeysLooked = false
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (locked) return super.dispatchKeyEvent(event)
         if (event.keyCode == dreamWokeKey) {
@@ -961,6 +984,13 @@ class MainActivity : ComponentActivity() {
             volumeAtLift = volumeNow()
         }
         if (keysLogged++ < 200) DiagLog.i("key ${KeyEvent.keyCodeToString(event.keyCode)} ${if (event.action == KeyEvent.ACTION_DOWN) "down" else "up"} #${event.repeatCount} at ${event.eventTime}, view focused ${currentFocus != null}")
+        if (latePress.drops(event.action, event.keyCode, event.repeatCount, event.eventTime, SystemClock.uptimeMillis())) return true
+        if (latePress.inARow >= LATE_PRESSES && !lateKeysLooked &&
+            event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN && event.keyCode != KeyEvent.KEYCODE_VOLUME_MUTE
+        ) {
+            lateKeysLooked = true
+            HomeGuardService.keysComeLate(this)
+        }
         restartIdleTimer()
         // A press after Back asked for the screensaver, before it came up, cancels it. Otherwise
         // Back pressed twice queued a second start, which brought the screensaver back 150 ms
@@ -1033,12 +1063,32 @@ class MainActivity : ComponentActivity() {
         // and checked it). Aerial's own starts of this activity all carry ACTION_MAIN.
         val homeByComponent = intent.action == null && intent.component?.packageName == packageName
         if (intent.hasCategory(Intent.CATEGORY_HOME) || intent.action == Intent.ACTION_MAIN || homeByComponent) {
+            if (broughtBackByRecents(intent)) {
+                DiagLog.i("Home started from the recent apps; it stays as it was left")
+                openedAppSinceHome = false
+                return
+            }
             // Since 1.11 Home Guard answers Home from an app by bringing Aerial back with this same
             // intent, so the intent alone cannot tell Home-on-Home from coming back from an app.
             vm.onHomePressed(resetFocus = !openedAppSinceHome)
             openedAppSinceHome = false
         }
     }
+
+    /**
+     * Back in the recent apps, opened over Aerial, does not close them: SystemUI starts Home, with
+     * the action and category the Home key starts it with. Taken for the key, it put Home back on
+     * its first tile and shut the open folder (S905L3AB box, Android 9, issue #2098; the same on
+     * the Android 9 emulator). SystemUI announces it as "homekey" too, but it is the caller, where
+     * the key's start comes from the system itself with FROM_HOME_KEY. Not after standby, when
+     * Home starts afresh.
+     */
+    private fun broughtBackByRecents(intent: Intent): Boolean = Build.VERSION.SDK_INT >= 22 &&
+        intent.hasCategory(Intent.CATEGORY_HOME) && !intent.hasExtra(EXTRA_FROM_HOME_KEY) &&
+        returnsFromRecents(referrer?.host, SystemClock.uptimeMillis(), awayFrom = pausedAt, screenOffAt = screenOffAt)
+
+    private var pausedAt = Long.MIN_VALUE / 2
+    private var screenOffAt = Long.MIN_VALUE / 2
 
     override fun onStart() {
         super.onStart()
@@ -1059,7 +1109,7 @@ class MainActivity : ComponentActivity() {
         }
         idleHandler.postDelayed({ GuardSetup.rebindIfStalled(appCtx) }, 5_000)
         vm.reloadIfPackagesChanged()
-        ContextCompat.registerReceiver(
+        Receivers.register(
             this, packageReceiver,
             IntentFilter().apply {
                 addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -1070,7 +1120,7 @@ class MainActivity : ComponentActivity() {
             },
             ContextCompat.RECEIVER_EXPORTED,
         )
-        ContextCompat.registerReceiver(
+        Receivers.register(
             this, volumeReceiver,
             // Mute changes too: Sony BRAVIA VH21 (Android 12) mutes music at power-on and its
             // audio output service unmutes it a while later with no volume change, and Control
@@ -1079,7 +1129,7 @@ class MainActivity : ComponentActivity() {
             IntentFilter("android.media.VOLUME_CHANGED_ACTION").apply { addAction("android.media.STREAM_MUTE_CHANGED_ACTION") },
             ContextCompat.RECEIVER_EXPORTED,
         )
-        ContextCompat.registerReceiver(
+        Receivers.register(
             this, dayReceiver,
             IntentFilter().apply {
                 addAction(Intent.ACTION_DATE_CHANGED)
@@ -1127,10 +1177,11 @@ class MainActivity : ComponentActivity() {
         CecSwitch.register(this)
         if (!minuteReceiverOn) {
             // TIME_TICK is a protected system broadcast; it is only delivered to registered receivers.
-            ContextCompat.registerReceiver(this, minuteReceiver, IntentFilter(Intent.ACTION_TIME_TICK), ContextCompat.RECEIVER_NOT_EXPORTED)
+            Receivers.register(this, minuteReceiver, IntentFilter(Intent.ACTION_TIME_TICK), ContextCompat.RECEIVER_NOT_EXPORTED)
             minuteReceiverOn = true
         }
         KidsWatch.homeInFront = true
+        DroidlogicTvControl.homeInFront()
         Weather.whileShown(true)
         idleHandler.removeCallbacks(endHomeBounce)
         vm.homeBounce = false
@@ -1183,6 +1234,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         if (locked) return
         vm.resumed = false
+        pausedAt = SystemClock.uptimeMillis()
         if (minuteReceiverOn) { runCatching { unregisterReceiver(minuteReceiver) }; minuteReceiverOn = false }
         KidsWatch.homeInFront = false
         Weather.whileShown(false)
@@ -1271,7 +1323,13 @@ class MainActivity : ComponentActivity() {
             // firmware's running_package_name, took com.mitv.tvhome coming up for a Home press and
             // brought Aerial back 0.2 s after the tile opened it (MiTV-MFFU0, issue #1918, the
             // reporter's log; MiTV-MFTR0 the same). Opened on purpose, like PatchWall's own tile.
-            if (app.shortcut != null) allowInputThroughHome(app.launchIntent())
+            // The visit is for that screen alone: Back out of it uncovers PatchWall's home, which
+            // then goes the way of any stock launcher (issue #2080).
+            if (app.shortcut != null && isHomeApp(app.component.packageName)) {
+                HomeGuardService.allowStockLauncher(this, place = app.component)
+            }
+            if (HisiliconTpvSources.open(this, app.launchIntent())) return
+            if (DroidlogicTvControl.openHaier(this, app.launchIntent())) return
             if (HisenseSources.open(this, app.launchIntent())) return
             startActivity(settingsLaunchIntent(this, app.launchIntent()), options)
         } catch (e: Exception) {
@@ -1327,7 +1385,7 @@ class MainActivity : ComponentActivity() {
      * coocaa.intent.category.MYAPP_DISMISS).
      */
     private fun startStockDirectly(app: AppEntry): Boolean {
-        // Coocaa firmware from Android 13 only. On every other TV a failed stock-launcher start
+        // Coocaa firmware from Android 12 only. On every other TV a failed stock-launcher start
         // used to end there; trying the component once more with MAIN alone would change what those
         // TVs do, so keep the extra attempt behind the same check bringBackIntent() uses.
         if (!hidesStandardTasks(this)) return false
@@ -1352,6 +1410,7 @@ class MainActivity : ComponentActivity() {
 
     private fun open(intent: Intent) {
         FilmAfterInput.noteOpened(this, intent)
+        if (HisiliconTpvSources.open(this, intent)) return
         if (intent.hasExtra("inputSrc")) allowInputThroughHome(intent)
         // Older Konka: the input first, then its page, which only shows what is on (issue #710).
         if (KonkaSources.needsSwitch(intent)) {
@@ -1387,7 +1446,17 @@ class MainActivity : ComponentActivity() {
      * already name a component, and every firmware without the property, are returned untouched.
      */
     private fun bareOnRewritingFirmware(intent: Intent): Intent {
-        if (!rewritesLauncher || intent.component != null) return intent
+        if (!rewritesLauncher) return intent
+        // A named activity started as MAIN dies the same way: TCL's settings (com.tcl.settings
+        // .ui.MainActivity, Settings' gear and the settings key) came up and ended at once, while
+        // the bare component opened it (75V2, sugarcane / m7221, Android 8, issue #2084, the
+        // reporter's am start A/B). Its other actions (WIFISETTING) were left alone and opened.
+        if (intent.component != null) {
+            if (intent.action != Intent.ACTION_MAIN) return intent
+            return Intent().setComponent(intent.component).setData(intent.data)
+                .apply { intent.extras?.let { putExtras(it) } }
+                .addFlags(intent.flags or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         val target = runCatching { packageManager.resolveActivity(intent, 0)?.activityInfo }.getOrNull()
             ?: return intent
         return Intent().setComponent(ComponentName(target.packageName, target.name))
@@ -1511,7 +1580,7 @@ class MainActivity : ComponentActivity() {
          * root tasks, and Aerial started as Home showed and took keys at once. Where Aerial is not the
          * system's Home the category stays off: it made the system open a second, home-type task with
          * a fresh MainActivity every time (Xiaomi MiTV-MFTR0, 1.11). Only on Coocaa firmware from
-         * Android 13 ([hidesStandardTasks]): other TVs with Aerial as their Home keep the start they had.
+         * Android 12 ([hidesStandardTasks]): other TVs with Aerial as their Home keep the start they had.
          */
         fun bringBackIntent(context: Context): Intent {
             val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -1537,11 +1606,14 @@ class MainActivity : ComponentActivity() {
                 runCatching { context.packageManager.getPackageInfo("com.jmgo.launcher", 0) }.isSuccess
 
         /**
-         * Coocaa firmware (com.tianci.system) from Android 13, where a standard task's surface can stay
-         * hidden (see [bringBackIntent]). Seen on Skyworth 8R734_A7HP and 8R721_A5FP (titanite, PR #992).
+         * Coocaa firmware (com.tianci.system) from Android 12, where a standard task's surface can stay
+         * hidden (see [bringBackIntent]). Seen on Skyworth 8R734_A7HP and 8R721_A5FP (titanite,
+         * Android 13, PR #992), and on 85A6F Ultra 8H723_A6FU (Android 12, issue #1933): the window
+         * stayed visible=false / NOT_VISIBLE after the boot start and every Home press, and the
+         * reporter's `am start -c HOME -p app.orchard.tv -f 0x10200000` showed it and took keys at once.
          */
         internal fun hidesStandardTasks(context: Context): Boolean =
-            Build.VERSION.SDK_INT >= 33 &&
+            Build.VERSION.SDK_INT >= 31 &&
                 runCatching { context.packageManager.getPackageInfo("com.tianci.system", 0) }.isSuccess
 
         /**
@@ -1579,6 +1651,9 @@ class MainActivity : ComponentActivity() {
          * opened: its boot screen, or its home activity that comes before it (issue #963).
          */
         const val EXTRA_REOPEN_BOOT = "app.orchard.tv.REOPEN_BOOT"
+
+        /** Presses in a row 450 ms late before Home Guard looks at why; see LatePress. */
+        private const val LATE_PRESSES = 3
 
         /** How long after the key that woke a screensaver other keys are still taken as waking it. */
         const val WAKE_QUIET_MS = 400L

@@ -306,9 +306,18 @@ adb shell settings put global adb_enabled 0
 - 实体遥控器按主页键：固件先按组件拉起聚好看（`com.jamdeo.tv.vod/com.ju.main.launcher.LauncherActivity`）约 0.5–1 秒，再把 MAIN 交给 Aerial（`persist.vt.use_home_pkg=app.orchard.tv`，日志里没有守护拉回）。ADB 注入的 HOME 不经过这段，测不出来。
 - 装有 VIDAA 包时守护不开按键过滤（`keysPassThrough`）。报告人试 `filterHomeAlways`：重启前不闪，重启后主页键被吞、停在聚好看，已撤回。这一下闪是固件行为，目前没办法。
 
-## HZ32E35A（MSD6A348，安卓 4.4.4，Aerial Lite）：拔电冷启动后整机没声音（#1880，待验证）
+## HZ32E35A（MSD6A348，安卓 4.4.4，Aerial Lite）：拔电冷启动后整机没声音（#1880，Lite 1.55 没修好，之后又改过，待报告人验证）
 
 报告人：Lite 当默认桌面时，拔电再开机先在聚好看启动画面停约一分钟，进 Lite 后整机没声音（原桌面里也没有），切一次信号源就恢复；卸载 Lite 后正常。没声音时安卓这边全正常（未静音、15/15、ALSA 在消费数据）。日志里海信 `com.jamdeo.systemui.internal.FactoryModeManager` 一直在等默认桌面：`checkDefaultHomeActivityLaunched() for component=com.jamdeo.tv.vod/com.ju.main.launcher.LauncherActivity`、`DefaultHomeActivity has not been launched, wait until it gets up!`，循环不停。推测海信开机的收尾（含功放通路）要等聚好看的主页起来一次。已请报告人没声音时用 ADB 打开一次聚好看主页看声音会不会回来；回来的话，Lite 可以在这类海信上开机后先让聚好看起来一次。没有这台，没验证。
+
+2026-12-23：报告人确认冷启动没声音时，用 `SourceService`（普通 App 能绑定）切到一个信号源再切回 2562，声音就回来；只打开 LiveTv 或聚好看不行。Lite 已照此做（`HisenseBootSound`，`devices.json` 的 `bootSourceVia: 1281`，按 `VIDAA_TV` + `MSD6A348`）：开机 5 分钟内 Lite 启动时做一次，每次开机只做一次；当前不在 2562 时不动。手上没有这台，等报告人确认。没恢复时看 `logcat | grep "boot sound"`。
+
+2026-12-25：Lite 1.55 在报告人的电视上没有切源，也没有声音。没声音时 `getCurrentInputSource` 读到的是 2304（CUSTOM），不是 2562，所以 1.55 判断后什么都没做。报告人用自己的测试 App 找到了真正的原因：
+- 海信 SystemUI 的 `FactoryModeManager` 开机时等聚好看的主页起来一次，没起来就一直停在开机画面，也不执行收尾的「全局解静音」，策略静音位一直锁着。切源能重建通路，但解不开这个静音位。
+- 绑定 `com.jamdeo.tv.service/.AudioService`（普通 App 可以），调 `setAudioMuteType(0..9, false)`（事务 9），声音立即恢复，不用切源。`getMuteFlag`（事务 1）在没声音时也返回 false，不能用来判断。
+- BOOT_COMPLETED 后 3 秒拉起聚好看主页，再过 3 秒回桌面，等待循环就结束了，开机画面也很快放行；聚好看被开机画面盖着，看不到。报告人连续两次冷启动都成功。
+
+Lite 改成照这个做（`bootUnmute`），不再切源。儿童模式下不拉起聚好看，只解静音。手上没有这台，没在真机上验证；安卓 5 模拟器上用两个替身 App（同包名的服务和桌面）走过整个流程：开机后 3 秒原厂桌面起来、再 3 秒回 Lite、按键在 Lite，解静音每 15 秒一轮，每次开机只做一次，`getMuteFlag` 为 true 时跳过。
 
 ## H43E3A（VIDAA_TV，MSD6A648，安卓 6，Aerial 2.25）：从 HDMI 回来闪画面、别的 App 硬解失败；面板背光 0..30（2026-12-08，报告人逆向 + 实测，私下发来的报告）
 
@@ -317,3 +326,22 @@ adb shell settings put global adb_enabled 0
 - main 上（2.26 之后）：`HisenseSources.releaseToAndroid`，Aerial 回到前台 150 ms 和 850 ms 各查一次（第二次兜住原桌面一闪后 `AppSwitchManager` 又写回 HDMI）；先用 `SourceManager` 反射，没有方法再用原始事务；3 秒内刚开过信号源、或主页壁纸是信号源时不做；只在有 tiletransition 服务的电视上排队。**没真机验证**。
 - **面板背光**：`com.jamdeo.tv.service/.ConfigurationService`（`IConfigurationRemoteService`，导出、不要权限）。`OPTION_BACKLIGHT_MODE = 0x03000016`、`OPTION_CUSTOM_BACKLIGHT = 0x03000017`；`getConfig`（tx 2）写 `source, option, 1`，回 `非 0, type, int`；`setConfig`（tx 1）写 `source, option, 1, 1(INT), value`，回 `非 0`。`libhs_dtv_middleware.so` 的 `HsEnergy::SetBacklightUserValue` 只收 0..30、且背光模式必须是 0（用户），所以写之前先把模式切 0；0 也有最低 PWM，不会黑屏。实测 25 → pwm 138、30 → 255，22–91 ms 生效。
 - main 上（2.26 之后）：`VidaaBacklight`，只在有 `/system/lib/hsmwlibs/libhs_dtv_middleware.so` 和 ConfigurationService 时接管（别的 VIDAA 的选项量程可能不同）；控制中心亮度行显示电视自己的 0–30 档、一下一档，开着时 700 ms 轮询（同激光机）。Lite 同步。**没真机验证**，单测用假服务核对了报文顺序。
+
+## HDMI ARC 音量显示（75E3F，Android 9）
+
+HDMI 2 ARC 连接小米电视音响 2.1 时，实体遥控器按一次音量减，音响从 32 降到 30，但 Android `STREAM_MUSIC` 和海信 `com.jamdeo.tv.AudioManager.getVolume()` 均保持 11；`Settings.System.volume_music` 为 5。固件 `getAudioOutputDevice()` 返回 2，对应 `EnumConstants.AudioOutputDevice.TIL_AUDIO_HDMI_ARC`。普通诊断 App 无需特权即可读取这些接口。现场 `getHdmiARCStatus()` 为 true，`getHdmiArcEnable()` 却为 false，所以不能仅凭这两个开关判断当前输出。
+
+`HisenseArcVolume` 在工作线程读取当前输出，动态获取固件的 ARC 和电视扬声器枚举。ARC 时控制中心保留扬声器图标、隐藏音量条，显示「外置音响 · ARC」；切回电视扬声器恢复数字。文字固定单行，超长时用省略号，不持续滚动。其他电视共用的 `cc_volume_external` 文案保持原样。输出未知或接口异常时回退已有检测，音量加减和静音逻辑不变。此固件没有标准 `hdmi_control` 服务，也没有直接暴露的 CEC 设备节点，尚未找到音响真实音量读数。
+
+验证：346 项 standard 单测通过，release 构建及 lintVital 通过。在 75E3F 上使用独立 guard release 测试包，连同 APK 自带的 28.dm 安装，确认 dexopt 为 speed-profile。本轮精简文案后复测：ARC 显示「外置音响 · ARC」，切到电视扬声器恢复数字 17 和音量条，切回 ARC 恢复短提示。另用仅限诊断包的临时资源覆盖制造英文长文案，确认单行省略号。短文案及超长文案的状态行在间隔 8 秒的截图中均逐像素一致，没有滚动。测试资源覆盖与独立测试包已移除，官方桌面保留。其他海信固件未真机验证。
+
+## 视频 App 起不了播，要重启才好（Vidda MT9669，安卓 9，#2056，报告人日志）
+
+- 解码器是 MStar 的 `OMX.MS.AVC.Decoder`，只有一路 `Stream_0`。冷启动后，壁纸影片还没出第一帧就打开视频 App（BV2），Aerial 释放播放器时这一路没有还回去（`media.resource_manager` 里一直挂着），之后所有视频 App 都拿不到解码器，只能重启。等壁纸出过画面再进 App 就没事。
+- main 上（未发版）：解码器名字以 `OMX.MS.` 开头、还没出第一帧时，先暂停，等第一帧再释放，最多 5 秒（`LiveWallpaper.settleDecoder`）。代价是开机后马上进视频 App 时，App 起播可能要等一下。没有真机验证。
+
+## VIDAA C3 Pro（#2034，报告人 Agent 实测）
+
+- 4K：`ro.vt.4KUI_ability=2.1`、`ro.vtf.4kui.mtk=1`，给 App 的显示模式只有 1920×1080。还缺聚好看在前台时的 `dumpsys SurfaceFlinger`，看不出能不能做 4K 界面。
+- 亮度：画质接口在共享库 `com.hsp.rod`（JNI `libhsprod_jni.vt.hsp.so`），系统设置把它声明成可选库。哪个类、哪个方法管背光，还在等报告人列出 jar 里的类。
+- 有一次开机停在聚好看：当时诊断里守护是 `enabled=false`，无障碍列表里没有 Aerial，Aerial 是手动打开的。还不知道是海信清了列表还是禁用了组件，已请报告人下次先读设置再打开 Aerial。

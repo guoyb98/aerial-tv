@@ -341,6 +341,7 @@ object Updates {
     private fun finishSessionCommit(app: Context, file: File, id: Int, dmSize: Int?) {
         Log.i(TAG, "install session $id committed for ${file.length()} bytes, dex metadata ${dmSize ?: "none"}")
         DiagLog.i("update: session $id, dex metadata ${dmSize ?: "none"}")
+        if (answeredEarly.remove(id)) return
         // Hisense VIDAA_TV / MT9655 (Android 14, #1162) also accepts sessions without answering.
         // Silent updates need time to install and compile, not the short confirmation deadline.
         val timeout = if (mayInstallSilently(app)) SILENT_INSTALL_TIMEOUT_MS else ANSWER_TIMEOUT_MS
@@ -440,6 +441,15 @@ object Updates {
     private val main by lazy { Handler(Looper.getMainLooper()) }
     /** Sessions given up on: their answers, should they still come, are ignored. */
     private val abandoned = mutableSetOf<Int>()
+    /**
+     * Sessions answered before [finishSessionCommit] ran. The commit is made on a worker, so the
+     * answer can reach the main thread first. The wait for an answer then replaced the one for the
+     * confirmation page: confirmed more than eight seconds later, the session was given up as
+     * unanswered and the installer opened a second time, on an APK whose URI had gone with the
+     * replaced process ("problem parsing the package" after an update that had worked; Wanbo T6
+     * Max, Android 9, issue #2095, the reporter's log).
+     */
+    private val answeredEarly = mutableSetOf<Int>()
 
     /** From the commit to the system's answer; it comes within a second on the TVs at hand. */
     private const val ANSWER_TIMEOUT_MS = 8_000L
@@ -514,6 +524,7 @@ object Updates {
             Log.i(TAG, "session $id answered ($status) after it was given up")
             return
         }
+        if (awaiting?.id != id) answeredEarly += id
         stopAwaiting(id)
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
@@ -751,11 +762,16 @@ object Updates {
         }
     }
 
+    /** Some Android 9 firmwares collect archive certificates only for GET_SIGNATURES. */
+    @Suppress("DEPRECATION")
+    private fun signerFlags(): Int = PackageManager.GET_SIGNATURES or
+        (if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0)
+
     /** The APK's package info when it parses as this package, else null. */
     @Suppress("DEPRECATION")
     private fun verify(context: Context, file: File): PackageInfo? {
         if (!file.isFile) return null
-        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val flags = signerFlags()
         val info = runCatching { context.packageManager.getPackageArchiveInfo(file.path, flags) }.getOrNull() ?: return null
         return info.takeIf { it.packageName == context.packageName }
     }
@@ -767,13 +783,13 @@ object Updates {
     internal fun sameSigner(context: Context, apk: PackageInfo): Boolean {
         val pm = context.packageManager
         fun signers(info: PackageInfo?): Set<String>? {
-            val sigs = if (Build.VERSION.SDK_INT >= 28) {
+            val sigs = (if (Build.VERSION.SDK_INT >= 28) {
                 info?.signingInfo?.let { si -> si.apkContentsSigners?.takeIf { it.isNotEmpty() } ?: si.signingCertificateHistory }
-            } else info?.signatures
+            } else null)?.takeIf { it.isNotEmpty() } ?: info?.signatures
             return sigs?.takeIf { it.isNotEmpty() }?.map { it.toCharsString() }?.toSet()
         }
         val theirs = signers(apk) ?: return false
-        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val flags = signerFlags()
         val ours = signers(runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull()) ?: return false
         return theirs == ours
     }

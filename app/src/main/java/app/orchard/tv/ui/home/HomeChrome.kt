@@ -1,5 +1,6 @@
 package app.orchard.tv.ui.home
 
+import app.orchard.tv.system.Receivers
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -48,6 +49,7 @@ import app.orchard.tv.ui.components.smoothBorder
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -156,7 +158,7 @@ fun rememberNow(): State<LocalDateTime> {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                    Receivers.register(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
                     registered = true
                     refresh()
                 }
@@ -344,13 +346,18 @@ private fun Pictures(
         if (wallpaper == held.second) snapshotFlow { gridGlass() < 0.01f || moving() }.first { it }
         held = frosted to wallpaper
     }
+    // An updated still of the live aerial is already the cover for the returning film.
+    // Keep one state per live session so Dissolve never fades from a stale frame.
+    // On switching away, the outgoing layer still reads its own last picture.
+    val livePicture = if (wallpaper == Wallpapers.LIVE) rememberUpdatedState(backdrop) else null
     Dissolve(
-        targetState = backdrop,
+        targetState = (if (livePicture == null) backdrop else null) to livePicture,
         durationMs = 450,
         easing = Motion.EaseOut,
         modifier = Modifier.fillMaxSize(),
         label = "ambient",
-    ) { bmp ->
+    ) { (picture, live) ->
+        val bmp = live?.value ?: picture
         // In "Follow App" mode there is no frosted copy: the app's light is small and soft
         // already, so it makes the glass itself, changing with it.
         val own = remember(bmp, frosted == null) { bmp?.takeIf { frosted == null }?.let(::plateTinted) }
@@ -584,10 +591,15 @@ private val PlateTint = floatArrayOf(
 )
 
 /** The glass picture with the plate's tint applied ahead of time, so the plate is one plain draw. */
-private fun plateTinted(src: ImageBitmap): ImageBitmap {
-    val out = src.asAndroidBitmap().copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+internal fun plateTinted(src: ImageBitmap): ImageBitmap {
+    val bmp = src.asAndroidBitmap()
+    val soft = if (android.os.Build.VERSION.SDK_INT >= 26 && bmp.config == android.graphics.Bitmap.Config.HARDWARE) {
+        bmp.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+    } else bmp
+    val out = android.graphics.Bitmap.createBitmap(soft.width, soft.height, android.graphics.Bitmap.Config.ARGB_8888)
     val paint = android.graphics.Paint().apply { colorFilter = android.graphics.ColorMatrixColorFilter(PlateTint) }
-    android.graphics.Canvas(out).drawBitmap(src.asAndroidBitmap(), 0f, 0f, paint)
+    android.graphics.Canvas(out).drawBitmap(soft, 0f, 0f, paint)
+    if (soft !== bmp) soft.recycle()
     return out.frozen().asImageBitmap()
 }
 
