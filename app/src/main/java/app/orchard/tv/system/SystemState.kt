@@ -526,7 +526,7 @@ object SystemProbe {
             // TCL 50P8 (sugarcane_mi, Android 8) answers only its own Wi-Fi action (issue #1405).
             Intent("android.intent.action.WIFISETTING").setPackage("com.tcl.settings"),
             Intent(Intent.ACTION_MAIN).setComponent(ComponentName("com.tcl.settings", "com.tcl.settings.MainActivity")),
-            WHALEY_SETTINGS,
+            WHALEY_NETWORK,
         )
     }
 
@@ -658,6 +658,7 @@ object SystemProbe {
 
     fun startSettingsIntent(context: Context, intent: Intent) {
         if (HisiliconTpvSources.open(context, intent)) return
+        if (MstarSources.open(context, intent)) return
         if (DroidlogicTvControl.openHaier(context, intent)) return
         if (HisenseSources.open(context, intent)) return
         if (intent.component == ChanghongSettings.component) {
@@ -699,12 +700,18 @@ object SystemProbe {
         context.startActivity(settingsLaunchIntent(context, activity))
     }
 
-    /**
-     * Whaley (WTV55K1J, Android 5.0) answers no settings action; its network page is not exported,
-     * so the network button opens its settings too (issue #292).
-     */
+    /** Whaley (WTV55K1J, Android 5.0) answers no settings action (issue #292). */
     private val WHALEY_SETTINGS
         get() = Intent(Intent.ACTION_MAIN).setComponent(ComponentName("com.helios.setting", "com.helios.activity.StartActivity"))
+
+    /**
+     * Whaley's network page is not exported, but the exported entry of its settings opens it when
+     * told the page in "Data" (issue #2159, the reporter's adb on the TV).
+     */
+    private val WHALEY_NETWORK
+        get() = Intent("heliossetting.action.applaunch")
+            .setComponent(ComponentName("com.helios.setting", "com.helios.activity.StartActivity"))
+            .putExtra("Data", "page=network")
 
     /**
      * Coocaa/Skyworth keep the panel level in their picture middleware and ignore the standard
@@ -1167,7 +1174,8 @@ object SystemProbe {
         .ifEmpty { tclSources(context) }
         .ifEmpty { whaleySources(context) }
         .ifEmpty { dangbeiHuanglongSources(context) }
-        .ifEmpty { skyworthSources(context) } + listOfNotNull(usbSource(context))
+        .ifEmpty { skyworthSources(context) }
+        .ifEmpty { MstarSources.load(context) } + listOfNotNull(usbSource(context))
 
     /**
      * The TV's own player for USB drives, offered as one more input: owners switch the TV on to
